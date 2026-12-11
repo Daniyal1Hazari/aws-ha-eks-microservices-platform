@@ -66,6 +66,272 @@ jobs:
       - name: Checkout application source
         uses: actions/checkout@v4
 
+      - name: Diagnose GitHub OIDC token claims
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          response=$(curl -sS \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com")
+
+          token=$(printf '%s' "$response" | python3 -c \
+            'import json,sys; print(json.load(sys.stdin)["value"])')
+
+          OIDC_TOKEN="$token" python3 - <<'PY'
+          import os
+          import json
+          import base64
+
+          token = os.environ["OIDC_TOKEN"]
+          payload = token.split(".")[1]
+          payload += "=" * (-len(payload) % 4)
+
+          claims = json.loads(base64.urlsafe_b64decode(payload))
+
+          for key in (
+              "iss",
+              "aud",
+              "sub",
+              "repository",
+              "ref",
+              "job_workflow_ref",
+              "environment"
+          ):
+              if key in claims:
+                  print(f"{key}: {claims[key]}")
+          PY
+
+      - name: Configure AWS credentials using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push User Service image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: user-service-${{ github.sha }}
+        run: |
+          docker build \
+            -f application/user-service/Dockerfile \
+            -t "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" \
+            application/user-service
+
+          docker push "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+      - name: Build and push Product Service image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: product-service-${{ github.sha }}
+        run: |
+          docker build \
+            -f application/product-service/Dockerfile \
+            -t "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" \
+            application/product-service
+
+          docker push "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+      - name: Build and push Order Service image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: order-service-${{ github.sha }}
+        run: |
+          docker build \
+            -f application/order-service/Dockerfile \
+            -t "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" \
+            application/order-service
+
+          docker push "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+      - name: Checkout GitOps repository
+        uses: actions/checkout@v4
+        with:
+          repository: Daniyal1Hazari/aws-ha-eks-microservices-gitops
+          ref: main
+          token: ${{ secrets.GITOPS_TOKEN }}
+          path: gitops
+          persist-credentials: true
+
+      - name: Update Kubernetes image tags
+        env:
+          IMAGE_REGISTRY: 769455123537.dkr.ecr.ap-south-1.amazonaws.com/ha-backend
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          registry = os.environ["IMAGE_REGISTRY"]
+          tag = os.environ["IMAGE_TAG"]
+
+          services = {
+              "user-service": "kubernetes/user-service/user-service.yaml",
+              "product-service": "kubernetes/product-service/product-service.yaml",
+              "order-service": "kubernetes/order-service/order-service.yaml",
+          }
+
+          for service, relative_path in services.items():
+              manifest = Path("gitops") / relative_path
+
+              if not manifest.is_file():
+                  raise FileNotFoundError(f"Manifest not found: {manifest}")
+
+              lines = manifest.read_text(encoding="utf-8").splitlines()
+              matches = 0
+
+              for index, line in enumerate(lines):
+                  if line.strip().startswith("image:") and "ha-backend:" in line:
+                      indentation = line[:len(line) - len(line.lstrip())]
+                      lines[index] = (
+                          f"{indentation}image: {registry}:"
+                          f"{service}-{tag}"
+                      )
+                      matches += 1
+
+              if matches != 1:
+                  raise RuntimeError(
+                      f"Expected exactly one ha-backend image in "
+                      f"{manifest}; found {matches}"
+                  )
+
+              manifest.write_text(
+                  "\n".join(lines) + "\n",
+                  encoding="utf-8"
+              )
+
+              print(f"Updated {manifest} to {service}-{tag}")
+          PY
+
+      - name: Commit and push GitOps changes
+        working-directory: gitops
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add \
+            kubernetes/user-service/user-service.yaml \
+            kubernetes/product-service/product-service.yaml \
+            kubernetes/order-service/order-service.yaml
+
+          if git diff --cached --quiet; then
+            echo "No GitOps manifest changes detected."
+            exit 1
+          fi
+
+          git commit -m "Deploy microservices image ${GITHUB_SHA}"
+          git push origin main
+
+name: AWS HA EKS Microservices CI/CD
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'application/user-service/**'
+      - 'application/product-service/**'
+      - 'application/order-service/**'
+      - '.github/workflows/microservices-cicd.yml'
+
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  AWS_ACCOUNT_ID: '769455123537'
+  ECR_REPOSITORY: ha-backend
+
+jobs:
+  build-and-test:
+    name: Build and Test All Microservices
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - user-service
+          - product-service
+          - order-service
+
+    steps:
+      - name: Checkout application source
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Build and test ${{ matrix.service }}
+        working-directory: application/${{ matrix.service }}
+        run: mvn -B clean verify
+
+  build-push-deploy:
+    name: Build Images, Push to ECR and Update GitOps
+    runs-on: ubuntu-latest
+    needs: build-and-test
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout application source
+        uses: actions/checkout@v4
+
+      - name: Diagnose GitHub OIDC token claims
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          response=$(curl -sS \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com")
+
+          token=$(printf '%s' "$response" | python3 -c \
+            'import json,sys; print(json.load(sys.stdin)["value"])')
+
+          OIDC_TOKEN="$token" python3 - <<'PY'
+          import os
+          import json
+          import base64
+
+          token = os.environ["OIDC_TOKEN"]
+          payload = token.split(".")[1]
+          payload += "=" * (-len(payload) % 4)
+
+          claims = json.loads(base64.urlsafe_b64decode(payload))
+
+          for key in (
+              "iss",
+              "aud",
+              "sub",
+              "repository",
+              "ref",
+              "job_workflow_ref",
+              "environment"
+          ):
+              if key in claims:
+                  print(f"{key}: {claims[key]}")
+          PY
+
       - name: Configure AWS credentials using GitHub OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
