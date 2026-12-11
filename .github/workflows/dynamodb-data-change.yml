@@ -7,7 +7,6 @@ on:
       - main
     paths:
       - 'data-change-requests/users/**'
-      - '.github/workflows/dynamodb-data-change.yml'
 
   workflow_dispatch:
     inputs:
@@ -102,8 +101,6 @@ jobs:
 
       - name: Insert record without overwriting existing data
         id: dynamodb
-        env:
-          USER_ID: ${{ steps.validate.outputs.user_id }}
         shell: bash
         run: |
           if aws dynamodb put-item \
