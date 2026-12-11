@@ -1,0 +1,219 @@
+
+name: DynamoDB Data Change Pipeline
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'data-change-requests/users/**'
+      - '.github/workflows/dynamodb-data-change.yml'
+
+  workflow_dispatch:
+    inputs:
+      request_file:
+        description: 'Path to the user JSON request file'
+        required: true
+        default: 'data-change-requests/users/user-1003.json'
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  DYNAMODB_TABLE: HAUsers
+  GITOPS_REPOSITORY: Daniyal1Hazari/aws-ha-eks-microservices-gitops
+
+jobs:
+  dynamodb-data-change:
+    name: Validate and Update DynamoDB
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout application repository
+        uses: actions/checkout@v4
+
+      - name: Select request file
+        id: request
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "file=${{ inputs.request_file }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "file=data-change-requests/users/user-1003.json" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate request and generate DynamoDB JSON
+        id: validate
+        env:
+          REQUEST_FILE: ${{ steps.request.outputs.file }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          request_path = Path(os.environ["REQUEST_FILE"])
+
+          if not request_path.is_file():
+              raise SystemExit(f"Request file not found: {request_path}")
+
+          with request_path.open(encoding="utf-8") as file:
+              request = json.load(file)
+
+          required = ["userId", "name", "email"]
+
+          for field in required:
+              value = request.get(field)
+              if not isinstance(value, str) or not value.strip():
+                  raise SystemExit(f"Invalid or missing field: {field}")
+
+          item = {
+              "userId": {"S": request["userId"].strip()},
+              "name": {"S": request["name"].strip()},
+              "email": {"S": request["email"].strip()}
+          }
+
+          with open("dynamodb-item.json", "w", encoding="utf-8") as file:
+              json.dump(item, file)
+
+          with open("dynamodb-key.json", "w", encoding="utf-8") as file:
+              json.dump({"userId": item["userId"]}, file)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"user_id={request['userId'].strip()}\n")
+
+          print("Request validation successful.")
+          print(f"Validated record ID: {request['userId']}")
+          PY
+
+      - name: Configure AWS credentials using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.DYNAMODB_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GitHubActionsDynamoDBDataChange
+
+      - name: Verify AWS identity
+        run: |
+          aws sts get-caller-identity
+
+      - name: Insert record without overwriting existing data
+        id: dynamodb
+        env:
+          USER_ID: ${{ steps.validate.outputs.user_id }}
+        shell: bash
+        run: |
+          if aws dynamodb put-item \
+            --table-name "$DYNAMODB_TABLE" \
+            --item file://dynamodb-item.json \
+            --condition-expression "attribute_not_exists(userId)" \
+            --region "$AWS_REGION" \
+            2>put-error.txt; then
+
+            echo "operation=PutItem" >> "$GITHUB_OUTPUT"
+            echo "New DynamoDB record inserted successfully."
+
+          elif grep -q "ConditionalCheckFailedException" put-error.txt; then
+
+            echo "Record already exists. Verifying its contents."
+
+            aws dynamodb get-item \
+              --table-name "$DYNAMODB_TABLE" \
+              --key file://dynamodb-key.json \
+              --consistent-read \
+              --region "$AWS_REGION" \
+              --output json > existing-item.json
+
+            if jq -e --slurpfile expected dynamodb-item.json \
+              '.Item == $expected[0]' existing-item.json > /dev/null; then
+
+              echo "operation=PutItem-AlreadyExists-Matching" >> "$GITHUB_OUTPUT"
+              echo "Existing record matches the request. Safe retry."
+
+            else
+              echo "ERROR: Existing record differs from the request."
+              echo "Refusing to overwrite existing data."
+              exit 1
+            fi
+
+          else
+            cat put-error.txt
+            exit 1
+          fi
+
+      - name: Verify DynamoDB record
+        run: |
+          aws dynamodb get-item \
+            --table-name "$DYNAMODB_TABLE" \
+            --key file://dynamodb-key.json \
+            --consistent-read \
+            --region "$AWS_REGION" \
+            --output json
+
+      - name: Checkout GitOps repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GITOPS_REPOSITORY }}
+          token: ${{ secrets.GITOPS_TOKEN }}
+          ref: main
+          path: gitops
+
+      - name: Update GitOps audit ConfigMap
+        env:
+          REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          RECORD_ID: ${{ steps.validate.outputs.user_id }}
+          OPERATION: ${{ steps.dynamodb.outputs.operation }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          path = Path("gitops/kubernetes/data-change/data-change-audit.yaml")
+
+          if not path.is_file():
+              raise SystemExit(f"GitOps audit file not found: {path}")
+
+          content = path.read_text(encoding="utf-8")
+
+          values = {
+              "last-request-id": os.environ["REQUEST_ID"],
+              "last-record-id": os.environ["RECORD_ID"],
+              "last-table": "HAUsers",
+              "last-operation": os.environ["OPERATION"],
+              "last-status": "success"
+          }
+
+          for key, value in values.items():
+              pattern = rf"(?m)^  {re.escape(key)}:.*$"
+              replacement = f'  {key}: "{value}"'
+              content, count = re.subn(pattern, lambda _: replacement, content)
+
+              if count != 1:
+                  raise SystemExit(
+                      f"Expected exactly one {key} entry; found {count}"
+                  )
+
+          path.write_text(content, encoding="utf-8")
+          print("GitOps audit ConfigMap updated.")
+          PY
+
+      - name: Commit and push GitOps audit update
+        working-directory: gitops
+        env:
+          REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add kubernetes/data-change/data-change-audit.yaml
+
+          if git diff --cached --quiet; then
+            echo "No GitOps audit changes to commit."
+          else
+            git commit -m "chore: update DynamoDB data change audit ${REQUEST_ID}"
+            git push origin main
+          fi
