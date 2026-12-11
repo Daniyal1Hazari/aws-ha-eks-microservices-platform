@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: podidentity-user-cleanup
+  namespace: microservices
+spec:
+  serviceAccountName: user-service-sa
+  restartPolicy: Never
+  containers:
+    - name: aws-cli
+      image: public.ecr.aws/aws-cli/aws-cli:latest
+      command:
+        - aws
+        - dynamodb
+        - delete-item
+        - --table-name
+        - HAUsers
+        - --key
+        - '{"userId":{"S":"podidentity-test-001"}}'
+        - --region
+        - ap-south-1

@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: podidentity-order-put-test
+  namespace: microservices
+spec:
+  serviceAccountName: order-service-sa
+  restartPolicy: Never
+  containers:
+    - name: aws-cli
+      image: public.ecr.aws/aws-cli/aws-cli:latest
+      command:
+        - aws
+        - dynamodb
+        - put-item
+        - --table-name
+        - HAOrders
+        - --item
+        - '{"orderId":{"S":"podidentity-order-test-001"},"userId":{"S":"user-test-001"},"productId":{"S":"product-test-001"},"status":{"S":"TESTING"},"totalAmount":{"N":"199.99"}}'
+        - --region
+        - ap-south-1

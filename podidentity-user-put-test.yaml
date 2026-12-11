@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: podidentity-user-put-test
+  namespace: microservices
+spec:
+  serviceAccountName: user-service-sa
+  restartPolicy: Never
+  containers:
+    - name: aws-cli
+      image: public.ecr.aws/aws-cli/aws-cli:latest
+      command:
+        - aws
+        - dynamodb
+        - put-item
+        - --table-name
+        - HAUsers
+        - --item
+        - '{"userId":{"S":"podidentity-test-001"},"name":{"S":"Pod Identity Test"},"email":{"S":"podidentity-test@example.com"}}'
+        - --region
+        - ap-south-1

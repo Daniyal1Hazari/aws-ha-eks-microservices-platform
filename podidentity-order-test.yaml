@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: podidentity-order-test
+  namespace: microservices
+spec:
+  serviceAccountName: order-service-sa
+  restartPolicy: Never
+  containers:
+    - name: aws-cli
+      image: public.ecr.aws/aws-cli/aws-cli:latest
+      command:
+        - aws
+        - sts
+        - get-caller-identity

@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: podidentity-order-get-test
+  namespace: microservices
+spec:
+  serviceAccountName: order-service-sa
+  restartPolicy: Never
+  containers:
+    - name: aws-cli
+      image: public.ecr.aws/aws-cli/aws-cli:latest
+      command:
+        - aws
+        - dynamodb
+        - get-item
+        - --table-name
+        - HAOrders
+        - --key
+        - '{"orderId":{"S":"podidentity-order-test-001"}}'
+        - --region
+        - ap-south-1

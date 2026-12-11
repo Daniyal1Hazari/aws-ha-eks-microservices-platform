@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: podidentity-product-cleanup
+  namespace: microservices
+spec:
+  serviceAccountName: product-service-sa
+  restartPolicy: Never
+  containers:
+    - name: aws-cli
+      image: public.ecr.aws/aws-cli/aws-cli:latest
+      command:
+        - aws
+        - dynamodb
+        - delete-item
+        - --table-name
+        - HAProducts
+        - --key
+        - '{"productId":{"S":"podidentity-product-test-001"}}'
+        - --region
+        - ap-south-1
